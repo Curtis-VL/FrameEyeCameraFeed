@@ -117,7 +117,16 @@ typedef struct {
     uint64_t        fp[MAX_RING];
     int             eye[MAX_RING];      /* which physical eye each slot holds */
     bool            both_eyes;
+    /* tearing guard: a slot is only published once it has stopped changing */
+    bool            pending[MAX_RING];  /* changed, not yet published         */
+    int             stable[MAX_RING];   /* polls the slot has been unchanged  */
 } ring_t;
+
+/*
+ * How many consecutive polls (~3 ms apart) a changed slot must hold still
+ * before it is treated as completely written.
+ */
+#define SETTLE_POLLS 2
 
 /* --------------------------------------------------------------- globals */
 
@@ -134,6 +143,7 @@ static ring_t   ring;
 static bool     locked;                 /* ring is valid and being streamed */
 static double   last_any;               /* when a ring slot last changed    */
 static int      refreshes[MAX_RING];    /* --verbose statistics             */
+static int      torn_skips;             /* --verbose: copies redone         */
 
 static pthread_mutex_t state_lock = PTHREAD_MUTEX_INITIALIZER;
 static char     status_line[256] = "starting";
@@ -1462,34 +1472,67 @@ static void publish_placeholder(void)
 
 /* ------------------------------------------------------- capture pipeline */
 
-/* Publish whatever the ring being streamed has new since the last look. */
+/*
+ * Publish whatever the ring being streamed has new since the last look.
+ *
+ * The producer writes each frame into its slot over several milliseconds.
+ * Publishing a slot the moment its fingerprint changes encodes a frame that
+ * is still being written: the top part from the new frame, the bottom from
+ * the old one (a horizontal tear).  So a changed slot is only marked pending;
+ * once it has held still for SETTLE_POLLS polls it is copied out of shared
+ * memory, the source is fingerprinted again to make sure nothing was written
+ * during the copy, and only that private copy is encoded.
+ */
 static void poll_ring(void)
 {
+    static unsigned char snap[EYE_STRIDE * EYE_HEIGHT];
+    const size_t len = (size_t)EYE_STRIDE * EYE_HEIGHT;
+
     if (!locked)
         return;
 
     bool   any = false;
     double t   = now_sec();
 
-    /* whichever slot just changed is holding the newest frame */
     for (int i = 0; i < ring.slots; i++) {
 
         const unsigned char *src = arenas[ring.arena].map + ring.off[i];
-        uint64_t fp = fingerprint(src, (size_t)EYE_STRIDE * EYE_HEIGHT);
+        uint64_t fp = fingerprint(src, len);
 
-        if (fp == ring.fp[i])
+        if (fp != ring.fp[i]) {
+            /* still (or newly) being written - wait for it to settle */
+            ring.fp[i]      = fp;
+            ring.pending[i] = true;
+            ring.stable[i]  = 0;
+            any = true;
+            continue;
+        }
+
+        if (!ring.pending[i] || ++ring.stable[i] < SETTLE_POLLS)
             continue;
 
-        ring.fp[i] = fp;
-        any = true;
+        cache_drop_range(src, len);
+        memcpy(snap, src, len);
+
+        uint64_t after = fingerprint(src, len);
+
+        if (after != fp) {
+            /* written to during the copy - try again once it settles */
+            ring.fp[i]     = after;
+            ring.stable[i] = 0;
+            torn_skips++;
+            continue;
+        }
+
+        ring.pending[i] = false;
         refreshes[i]++;
 
         int phys = ring.eye[i];
         int strm = opt_swap ? 1 - phys : phys;
 
         /* stream 2 is the raw frame, unflipped, for checking framing */
-        publish(&streams[2], src, 0, t);
-        publish(&streams[strm], src, opt_flip[phys], t);
+        publish(&streams[2], snap, 0, t);
+        publish(&streams[strm], snap, opt_flip[phys], t);
     }
 
     if (any)
@@ -1511,6 +1554,8 @@ static void discovery_wait(void)
 static void adopt_ring(const ring_t *r, const char *what)
 {
     ring   = *r;
+    memset(ring.pending, 0, sizeof(ring.pending));
+    memset(ring.stable, 0, sizeof(ring.stable));
     locked = true;
 
     memset(refreshes, 0, sizeof(refreshes));
@@ -1625,9 +1670,11 @@ static void *capture_thread(void *arg)
                 lp += snprintf(line + lp, sizeof(line) - lp, " %d", refreshes[i]);
 
             line[lp] = 0;
-            logmsg("slot refreshes in the last %.0f s:%s", t - last_report, line);
+            logmsg("slot refreshes in the last %.0f s:%s (copies redone: %d)",
+                   t - last_report, line, torn_skips);
 
             memset(refreshes, 0, sizeof(refreshes));
+            torn_skips = 0;
             last_report = t;
         }
 
